@@ -1,0 +1,430 @@
+---
+.title = "Most Languages Get DLL Imports Wrong",
+.author = "",
+.date = @date("2026-12-29T00:00:00"),
+.layout = "blogpost.shtml",
+---
+
+`raylib.dll` and Windows' `user32.dll` both have a function called `CloseWindow`. raylib's closes your window while user32's [minimizes it](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-closewindow). So what happens if your app links to both?
+
+I tried it with raylib 6.2 and a small x64 C program that calls `CloseWindow`. It depends on the order you list the libraries:
+
+| Link line | `CloseWindow` comes from |
+| --- | --- |
+| `link app.obj raylibdll.lib user32.lib` | `raylib.dll` |
+| `link app.obj user32.lib raylibdll.lib` | `USER32.dll` |
+
+Both link without a warning, even with `/WX`. In the second one, the call that should close your window goes to the Windows function, which expects a window handle you never passed, and raylib's cleanup never runs.
+
+Native languages like C and C++ have no way to declare which DLL a function comes from. That job of matching a function to a DLL is typically done at link time, and it's "first come, first served". If two DLLs have a function with the same name, whichever one the linker sees first wins. Some modern languages let you declare the DLL, but many of them eventually call the same linkers without passing this information along, so they fall back to the old C/C++ behavior without so much as a warning.
+
+As far as I can tell, existing raylib apps really are depending on the link order. raylib's Visual Studio examples list `raylib.lib` before `user32.lib`, and when someone got a `CloseWindow is already defined` error, the fix from raylib's author was "[You should link raylib.lib before other libraries](https://github.com/raysan5/raylib/issues/2987)". That looks like a static build of raylib, where the wrong order is at least an error.
+
+With the DLL, nothing tells you. `ShowCursor` is another function that's in both, and in 2023 someone reported that [raylib's wasn't working](https://github.com/raysan5/raylib/issues/3586). They were using Visual Studio with raylib from vcpkg, which builds a DLL by default. That would explain why they didn't get an error. vcpkg also [adds its libraries to the end of the list](https://github.com/microsoft/vcpkg/blob/2023.11.20/scripts/buildsystems/msbuild/vcpkg.targets#L116), after the ones Visual Studio already put there, which include `user32.lib`. Listing `raylib.lib` first [fixed it](https://github.com/raysan5/raylib/issues/3586#issuecomment-1834392026). I get the same problem with raylib 6.2 if I put `user32.lib` first.
+
+I ran into these name clashes when I contributed a [native Win32 backend](https://github.com/raysan5/raylib/pull/4869) to raylib, which has to rename nine `windows.h` declarations with macros just to compile.
+
+What's interesting is that this isn't a limitation of DLLs themselves. A program's import table lists the functions it needs under the DLL each one comes from. Every symbol is namespaced by a DLL, so why does the toolchain have to guess?
+
+[](<$image.siteAsset("ImportList.jpg").alt("A small, cheerful program.exe hands an import list to a hooded Windows PE/COFF runtime loader. The list names KERNEL32.dll, USER32.dll and GDI32.dll, each with functions to import.")>)
+
+## I blame C
+
+I just want to call a function named X from a DLL named Y. The import table can hold that, but C has no way to write it down. `__declspec(dllimport)` only says that a function comes from some DLL but it can't say which one. When you call `CloseWindow`, the compiler puts a symbol named `__imp_CloseWindow` in the object file, and there's no field for which DLL you meant.
+
+The DLL name comes from the import libraries on the link line. `raylibdll.lib` says `__imp_CloseWindow` is in `raylib.dll`, and `user32.lib` says it's in `USER32.dll`. The linker takes the first one it finds and stops looking, so it never notices that the other library has one too. I checked this with `link.exe`, LLD and GNU `ld`.
+
+I blame the linker too. It has both import libraries, so it could tell me that they both have `CloseWindow`. I'd make that an error, but I couldn't find an option for it in `link.exe` or LLD. I suspect most programs would never see it. I compared the import libraries that Visual Studio links by default, plus [eleven other common ones]($link.ref('test-setup')), and no function was in more than one of them. There are exceptions, like `mincore.lib`, which has many of the same functions as `kernel32.lib`, so there would need to be a way to turn it off.
+
+An error still wouldn't let me call both functions, though. For that, the symbols in the object file need to be namespaced by DLL, just like they are in the import table, and all C gives the linker is `__imp_CloseWindow`. Linkers can already handle namespaced symbols, as you'll see with Free Pascal.
+
+That explains C, but other languages don't have to work the same way. I wanted to know which ones let you import two functions with the same name from different DLLs, so I tried nine of them.
+
+## The test
+
+I made two DLLs that each export a function named `GetName`:
+
+```c
+// a.c
+__declspec(dllexport) const char *GetName(void) { return "a"; }
+```
+
+`b.c` is the same but returns `"b"`. Building them with `cl /LD a.c` and `cl /LD b.c` also produces the import libraries `a.lib` and `b.lib`. A correct program calls both functions and prints `a b`.
+
+You can always get `a b` by calling `LoadLibrary` and `GetProcAddress` yourself, but that skips the import table and I only wanted to test normal imports. To be sure that's what I was testing, I wrote [imports.c]($link.siteAsset('imports.c')) to print what's in the import table. Its output matched `dumpbin /imports` on every test program that built. It doesn't show delay-loaded imports.
+
+> **Note:** You can also import a function by its index in the DLL's export table, called its ordinal, but Windows DLLs don't maintain a stable order so most programs just use names.
+
+## The results
+
+- ✅: both functions were imported
+- ❌: the code declared which DLL but it got the wrong one
+- ➖: the code can't declare which DLL, so both calls went to whichever one the linker found first
+
+I'm grading what the code says against what the exe does. A ❌ doesn't mean the compiler breaks its own spec.
+
+| Toolchain | Mechanism | Imports `GetName` from | Prints |
+| --- | --- | --- | --- |
+| Zig | `extern "a"` / `extern "b"` | `a.dll` | `a a` ❌ |
+| Rust | `raw-dylib`, one crate | `a.dll` | `a a` ❌ |
+| Rust | `raw-dylib`, two crates | `b.dll` | `b b` ❌ |
+| Odin | two `foreign` blocks, or two packages | `a.dll` | `a a` ❌ |
+| C# Native AOT | `DllImport` with `DirectPInvoke` | `a.dll` | `a a` ❌ |
+| C (MSVC) | `dllimport`, two translation units | `a.dll` | `a a` ➖ |
+| C (MinGW gcc) | `dllimport`, two translation units | `a.dll` | `a a` ➖ |
+| C++ (MSVC) | `extern "C"` `dllimport` in two namespaces | `a.dll` | `a a` ➖ |
+| D (DMD) | `extern(C)` in two modules | `a.dll` | `a a` ➖ |
+| D (LDC) | `extern(C)` in two modules | `b.dll` | `b b` ➖ |
+| D (LDC), compiled separately | `extern(C)` in two modules | `a.dll` | `a a` ➖ |
+| Free Pascal | `external 'a.dll' name 'GetName'` | both | `a b` ✅ |
+| Go | `//go:cgo_import_dynamic` | both | `a b` ✅ |
+| Rust | `raw-dylib`, `link_ordinal` | both, by ordinal | `a b` ✅ |
+| Zig 0.16.0 `-fno-llvm` | `extern "a"` / `extern "b"` | both | `a b` ✅ |
+
+I ran these on x64 in early November 2026 and added the MinGW row in late December. The exact versions are in [the test setup]($link.ref('test-setup')).
+
+None of the ❌ or ➖ ones gave me an error or a warning about the duplicate name. The closest I got was `link /VERBOSE:UNUSEDLIBS`, which does list `b.lib`, but it's next to `uuid.lib` and `OLDNAMES.lib`, because having an unused library is normal.
+
+## C, C++ and D can't say it
+
+In C the same name means the same function, so the closest you can get is to declare `GetName` in two different files:
+
+```c
+// tu_a.c
+__declspec(dllimport) const char *GetName(void);
+const char *call_a(void) { return GetName(); }
+
+// tu_b.c
+__declspec(dllimport) const char *GetName(void);
+const char *call_b(void) { return GetName(); }
+
+// two.c
+#include <stdio.h>
+const char *call_a(void);
+const char *call_b(void);
+int main(void) { printf("%s %s\n", call_a(), call_b()); }
+```
+
+```sh
+cl /c tu_a.c tu_b.c two.c
+link /out:two.exe tu_a.obj tu_b.obj two.obj a.lib b.lib
+```
+
+That prints `a a`, and `b.dll` isn't in the import table at all. You can get `a b` by writing the `.idata` sections by hand in inline assembly, which I also tried with `zig cc`, but at that point you're building the import table yourself.
+
+C++ has namespaces, but they don't help here. To match a plain DLL export you need `extern "C"`, and [the C++ standard](https://eel.is/c++draft/dcl.link#7) says that two `extern "C"` functions with the same name are the same function, even in different namespaces. So `a::GetName()` and `b::GetName()` both call `a.dll`.
+
+D has modules and a `pragma(lib)`:
+
+```
+module moda;
+pragma(lib, "a");
+export extern(C) const(char)* GetName();
+```
+
+`modb` is the same with `b`, and `main` calls `moda.GetName()` and `modb.GetName()`. The pragma only adds a library to the link, like C's `#pragma comment(lib)`. DMD binds both calls to `a.dll`. LDC binds both to `b.dll` if it compiles the modules together, and to `a.dll` if you compile them separately or swap the two `import` lines.
+
+## Zig, Rust, Odin and C# say it and get ignored
+
+These all let you say which DLL you want. Then they hand the linker the same symbol a C compiler would, and the DLL name gets lost.
+
+### Zig
+
+Zig's syntax for this looks like exactly what you'd want:
+
+```zig
+const std = @import("std");
+const a = struct { extern "a" fn GetName() callconv(.c) [*:0]const u8; };
+const b = struct { extern "b" fn GetName() callconv(.c) [*:0]const u8; };
+pub fn main() void {
+    std.debug.print("{s} {s}\n", .{ a.GetName(), b.GetName() });
+}
+```
+
+```sh
+zig build-exe -target x86_64-windows-gnu main.zig -L. -la -lb
+```
+
+It prints `a a`. So does the `@extern` version with `.library_name` and `.is_dll_import = true`.
+
+Zig 0.16.0 gets it right if you pass `-fno-llvm`. That broke in 0.17.0, and it's still broken in 0.17.1 and on master. With `-fno-llvm` on those versions, the code above prints `a a` again and the `@extern` version segfaults at runtime. I haven't tracked down what changed. There is an open proposal to [do away with import libraries](https://codeberg.org/ziglang/zig/issues/31953), because `extern "a"` already tells the compiler the function and the DLL.
+
+### Rust
+
+Rust has `raw-dylib`, where you name the DLL on the extern block and Rust [generates the import library itself](https://doc.rust-lang.org/reference/items/external-blocks.html#dylib-versus-raw-dylib). [Its RFC](https://rust-lang.github.io/rfcs/2627-raw-dylib-kind.html) gives this exact problem as a reason to add it. Normally, "if multiple libraries provide the same symbol the linker will choose one of them", but with `raw-dylib`, "the user is ensured that the symbol will come from the specified dll". Let's try it:
+
+```rust
+use std::ffi::{CStr, c_char};
+
+mod a {
+    #[link(name = "a", kind = "raw-dylib")]
+    unsafe extern "C" {
+        pub fn GetName() -> *const super::c_char;
+    }
+}
+
+mod b {
+    #[link(name = "b", kind = "raw-dylib")]
+    unsafe extern "C" {
+        pub fn GetName() -> *const super::c_char;
+    }
+}
+
+fn main() {
+    let a = unsafe { CStr::from_ptr(a::GetName()) };
+    let b = unsafe { CStr::from_ptr(b::GetName()) };
+    println!("{} {}", a.to_str().unwrap(), b.to_str().unwrap());
+}
+```
+
+That prints `a a`, with or without optimizations. Giving each function its own Rust name with `#[link_name = "GetName"]` doesn't change anything.
+
+It gets stranger if you put each extern block in its own crate. Here are two separate programs that only differ in the order of the calls. I've left out the C string conversion:
+
+```rust
+println!("{} {}", a_sys::GetName(), b_sys::GetName()); // prints "b b"
+println!("{} {}", b_sys::GetName(), a_sys::GetName()); // prints "a a"
+```
+
+Reordering two calls changes which DLL both of them use, because it changes which crate comes first on the link line.
+
+This also means you can hit the problem without writing any of it yourself, if two of your dependencies import the same name from different DLLs.
+
+The RFC even has the fix in it. It says that "Rust will keep the symbol mangled" and write the import data directly, which would keep the two apart. Today Rust generates an import library instead, and the names in it aren't mangled. [rust-lang/rust#155969](https://github.com/rust-lang/rust/issues/155969) reports the same thing with `RtlFillMemory`, which `kernel32.dll` and `ntdll.dll` both export. As of late December 2026 it's open, and there's no decision on whether to mangle the names, make it a hard error, or leave it alone. There's also [#113050](https://github.com/rust-lang/rust/issues/113050), open since 2023, where exporting a function with the same name as a `raw-dylib` import makes calls to the import go to your own function.
+
+`#[link_ordinal]` does work, but then you're importing by number. `GetName` is ordinal 1 in both of my DLLs, and that depends on how each DLL was built.
+
+### Odin
+
+In Odin, each `foreign` block belongs to a library:
+
+```
+package main
+import "core:fmt"
+foreign import a "a.lib"
+foreign import b "b.lib"
+foreign a { @(link_name="GetName") a_GetName :: proc "c" () -> cstring --- }
+foreign b { @(link_name="GetName") b_GetName :: proc "c" () -> cstring --- }
+main :: proc() { fmt.println(a_GetName(), b_GetName()) }
+```
+
+This prints `a a` with both the default linker and `-linker:lld`, and so does declaring `GetName` in two separate packages. You could argue Odin deserves a ➖ like D, since `foreign import` also just names a library to link. I gave it a ❌ because the declaration is inside `foreign a`.
+
+### C#
+
+Normal C# loads DLLs at runtime, so it gets this right:
+
+```cs
+[DllImport("a", EntryPoint = "GetName", CallingConvention = CallingConvention.Cdecl)] static extern IntPtr a_GetName();
+[DllImport("b", EntryPoint = "GetName", CallingConvention = CallingConvention.Cdecl)] static extern IntPtr b_GetName();
+```
+
+Print both through `Marshal.PtrToStringAnsi` and you get `a b`, including under Native AOT. But Native AOT can also bind these at link time. If you add `<DirectPInvoke Include="a" />` and `<DirectPInvoke Include="b" />` to the project and pass the import libraries as `<NativeLibrary>` items, the same source prints `a a`.
+
+## Free Pascal and Go get it right
+
+### Free Pascal
+
+```
+program two;
+function a_GetName: PChar; cdecl; external 'a.dll' name 'GetName';
+function b_GetName: PChar; cdecl; external 'b.dll' name 'GetName';
+begin
+  writeln(a_GetName, ' ', b_GetName);
+end.
+```
+
+That's the whole program. It prints `a b`, and it doesn't need import libraries or any flags.
+
+This is ordinary Free Pascal, covered in the Programmer's Guide under [Declaring external functions or procedures](https://www.freepascal.org/docs-html/current/prog/progsu148.html). You can also declare `GetName` under the same name in two units and call `ua.GetName()` and `ub.GetName()`. It works with Free Pascal's own linker and with GNU `ld` through `-Xe`.
+
+### Go
+
+Most Go code would use `syscall.NewLazyDLL`, which loads the DLL at runtime like C# does and also works. But Go can put both in the import table:
+
+```go
+package main
+
+import (
+	"fmt"
+	"syscall"
+	"unsafe"
+)
+
+//go:cgo_import_dynamic a_GetName GetName%0 "a.dll"
+//go:cgo_import_dynamic b_GetName GetName%0 "b.dll"
+
+//go:linkname a_GetName a_GetName
+//go:linkname b_GetName b_GetName
+var a_GetName, b_GetName unsafe.Pointer
+
+func call(f unsafe.Pointer) string {
+	s, _, _ := syscall.SyscallN(uintptr(f))
+	return unsafe.String((*byte)(unsafe.Pointer(s)), 1) // one-character strings
+}
+
+func main() {
+	fmt.Println(call(a_GetName), call(b_GetName))
+}
+```
+
+This prints `a b`, no C compiler involved. The directive takes a local name, a remote name and a DLL, and the two imports don't collide because their local names are different. Go's own runtime uses it to import from `kernel32.dll`.
+
+It's not a friendly API. You're calling through a raw pointer, and `go vet` complains about the conversion in `call`. The directive is meant for internal use, though a comment in the compiler source explicitly allows it for general use, citing Solaris code. I only tested Go's internal linker, since external linking requires cgo.
+
+## The workaround: EXPORTAS
+
+You can get a separate local name and remote name in most of the other languages too, with a `.def` file for each DLL:
+
+```
+LIBRARY a.dll
+EXPORTS
+a_GetName EXPORTAS GetName
+```
+
+```
+LIBRARY b.dll
+EXPORTS
+b_GetName EXPORTAS GetName
+```
+
+Your code links against `a_GetName`, and the import table says `GetName`. Generate an import library from each file with `lib /def:a.def /machine:x64` or `zig dlltool -m i386:x86-64 -d a.def -l a.lib`, then link both:
+
+```c
+#include <stdio.h>
+__declspec(dllimport) const char *a_GetName(void);
+__declspec(dllimport) const char *b_GetName(void);
+int main(void) { printf("%s %s\n", a_GetName(), b_GetName()); }
+```
+
+This prints `a b`, and both DLLs are in the import table:
+
+```
+a.dll
+    GetName
+b.dll
+    GetName
+```
+
+I'm not the first to do this. In 2023 Chris Wellons wrote [How to link identical function names from different DLLs](https://nullprogram.com/blog/2023/08/27/), which calls both `malloc`s from `msvcrt.dll` and `ucrtbase.dll` in one program using GNU `dlltool`. The post says that as far as the author knows, MSVC's `lib` can't quite do this. With `EXPORTAS`, version 14.44 can, though Microsoft's [EXPORTS documentation](https://learn.microsoft.com/en-us/cpp/build/reference/exports) doesn't mention it.
+
+It worked for me with MSVC, `zig cc`, Zig's default LLVM build (0.15.2, 0.16.0, 0.17.0 and master), Rust, LDC, Odin with `-linker:lld` and C# Native AOT. I hit a few gotchas along the way:
+
+- With `lib.exe`, `a_GetName = GetName` looks like it should work, and it builds. But the exe imports a function named `a_GetName` and fails to load with `STATUS_ENTRYPOINT_NOT_FOUND`.
+- With MinGW, use `a_GetName == GetName`, which is the form in Wellons' post. GNU `dlltool` accepts `EXPORTAS` without a warning, but the exe it leads to imports `a_GetName` and fails to load. GNU `ld` also can't read the `EXPORTAS` libraries that `lib.exe` makes.
+- LLVM needs to be version 19 or newer, which is when support was added to [its tools](https://github.com/llvm/llvm-project/pull/78772) and [LLD](https://llvm.googlesource.com/llvm-project/lld/+/bec0efd9b347583a598f4bf5800ac88f781f04c9%5E%21/). `llvm-dlltool` 18.1.3 puts `a_GetName` in the import table, and it doesn't work with the `==` form either.
+- DMD's bundled LLD 9 turns these into imports of ordinal 0, and the exe fails to load with `STATUS_ORDINAL_NOT_FOUND`. Setting `LINKCMD64=link.exe` fixes it. Odin's default linker, RADLINK, does the same thing, and `-linker:lld` fixes that one.
+- Zig's `-fno-llvm` can't use these libraries. 0.17.0 and master stop with `TODO handle name_type NAME_EXPORTAS`, and with 0.16.0 the exe crashes.
+
+This would also help the raylib backend. Here's [how it renames things today](https://github.com/raysan5/raylib/blob/f61c2c504d56e6d18b05d024490bd4bdd0fb2448/src/platforms/rcore_desktop_win32.c#L45), trimmed down:
+
+```c
+#define CloseWindow CloseWindowWin32
+#define Rectangle RectangleWin32
+#define ShowCursor ShowCursorWin32
+
+#include <windows.h>
+
+#undef CloseWindow
+#undef Rectangle
+#undef ShowCursor
+```
+
+It gets away with this because it never calls those Windows functions. If you call `ShowCursorWin32`, it won't link, since `user32.lib` has no symbol by that name. If you call `ShowCursor` from another file without the macros, you get `ShowCursor already defined`, because raylib and `user32.lib` both define it. With `ShowCursorWin32 EXPORTAS ShowCursor` in a `.def` file, the call works.
+
+## What I'd like instead
+
+`EXPORTAS` works, but I don't think it's a good answer. You need an extra `.def` file and import library for something the import table already supports, and names like `a_GetName` can still collide with someone else's.
+
+I'd rather put the DLL name in the code. C compilers already let you do something like this for WebAssembly, where an import is also a pair, a module and a name. [Clang has attributes for both](https://clang.llvm.org/docs/AttributeReference.html#import-module):
+
+```c
+__attribute__((import_module("a"), import_name("GetName"))) const char *a_GetName(void);
+__attribute__((import_module("b"), import_name("GetName"))) const char *b_GetName(void);
+```
+
+That compiles to two separate imports. For DLLs, `dllimport` could take the same two things, and `windows.h` could declare `CloseHandle` like this:
+
+```c
+__declspec(dllimport("kernel32.dll", "CloseHandle")) BOOL WINAPI CloseHandle(HANDLE hObject);
+```
+
+If two headers conflict, you can rename one with a macro, and the import name doesn't change because it's a string:
+
+```c
+#define GetName a_GetName
+#include "a.h"
+#undef GetName
+
+#define GetName b_GetName
+#include "b.h"
+#undef GetName
+```
+
+It could take an ordinal in place of the name too, but I wouldn't use that for Windows DLLs. `CloseHandle` is 163 on my build of Windows, and it's been 126, 135, 138, 149 and 165 on other Windows 10 and 11 releases. It wouldn't make your program much faster either. [In my tests]($link.ref('ordinal-measurements')), it saved about 8 ns per import over using the name with a correct hint.
+
+I tried two ways a compiler could implement this with today's `link.exe`. The first is to write the import data straight into each object file. That works, but two files that import `GetName` from `a.dll` put `a.dll` in the import table twice, and `/DELAYLOAD:a.dll` gets ignored with a warning. The second is for the compiler to generate an import library, with symbols named after the pair:
+
+```
+LIBRARY a.dll
+EXPORTS
+a$GetName EXPORTAS GetName
+```
+
+With this one, both files share a single import and `/DELAYLOAD` works. A real version would need to be more careful with the names, since `$` is allowed in DLL names and export names, and DLL names aren't case-sensitive.
+
+Rust and Zig could do this today, because they run the linker themselves. It's harder for C, where `cl /c` only writes an object file. The compiler could write a `.lib` next to it, or it could record the DLL and the name in the object file and leave the rest to the linker. `dllexport` already works like that second one, by putting an `/EXPORT` option for the linker in the object file.
+
+Zig, Rust and C# already have the syntax. They'd only need to keep the DLL name attached to the function until it reaches the import table.
+
+There are downsides. People in the Rust issue point out that mangling the names would stop you from overriding an import with your own function, and that a hard error could break code that imports the same function through two different DLLs, which happens with re-exports and API sets. Putting the DLL name in a header also takes a choice away from the person linking. If you link with `mincore.lib` today, `CloseHandle` comes from `api-ms-win-core-handle-l1-1-0.dll`, and with my version of `windows.h` it wouldn't.
+
+Microsoft has used that kind of override itself. In 2001 it shipped the [Microsoft Layer for Unicode](https://learn.microsoft.com/en-us/archive/msdn-magazine/2001/october/mslu-develop-unicode-applications-for-windows-9x-platforms-with-the-microsoft-layer-for-unicode), which let Unicode programs run on Windows 9x. Its `unicows.lib` defined functions with the same names as the ones in `kernel32.lib`, `user32.lib` and others, so the linker had to see it first. [The instructions](https://learn.microsoft.com/en-us/previous-versions/ms812698%28v=msdn.10%29) have you remove 16 system libraries from the link with `/nod`, add `unicows.lib`, and then add the system libraries back after it. That wouldn't work if `windows.h` named the DLLs. But it had the same trap as raylib. The article warns that if you link it wrong, "some APIs will fail and some will succeed, resulting in a very unstable situation".
+
+I'm fine with giving up that kind of override when I'm the one who wrote the DLL name. If I write `extern "a"` on one function and `extern "b"` on another, I want one from each, and if the compiler can't do that, I'd like it to tell me.
+
+---
+
+## Appendix
+
+### [Test setup]($section.id('test-setup'))
+
+The `llvm-dlltool` 18.1.3 and MinGW toolchains ran on Linux. Everything else, including the exes that MinGW built, ran natively on x64 Windows 11, with the DLLs built by `cl /LD`:
+
+- MSVC 14.44 with SDK 10.0.22621, installed with [msvcup](https://github.com/marler8997/msvcup)
+- MinGW-w64 gcc 13.2.0 with GNU binutils 2.41.90, from Ubuntu 24.04
+- Zig 0.15.2, 0.16.0, 0.17.0 and 0.18.0-dev.855 (master), targeting `x86_64-windows-gnu`. The `x86_64-windows-msvc` target matched on 0.16.0, 0.17.0 and master.
+- Rust 1.99.1, targeting `x86_64-pc-windows-msvc`
+- Go 1.27.3
+- DMD 2.113.1 and LDC 1.43.0
+- Odin dev-2026-11-nightly:9a69916
+- .NET SDK 10.0.403
+- Free Pascal 3.2.2
+
+In late December I re-ran the Zig example on 0.17.1 and 0.18.0-dev.2036, and the one-crate and two-crate Rust examples on 1.101.0. The results were the same.
+
+To look for functions that are in more than one import library, I compared the ones a Visual Studio project links by default (`kernel32`, `user32`, `gdi32`, `winspool`, `comdlg32`, `advapi32`, `shell32`, `ole32`, `oleaut32`, `uuid`, `odbc32`, `odbccp32`, `msvcrt`, `ucrt` and `vcruntime`) with `ws2_32`, `winmm`, `shlwapi`, `version`, `dbghelp`, `bcrypt`, `crypt32`, `opengl32`, `d3d11`, `dxgi` and `comctl32`. There were none. Outside that list, `ntdll` shares 20 functions with `kernel32`, `wsock32` shares 49 with `ws2_32`, and `mincore` overlaps with many of them.
+
+I didn't test x86 or ARM64, and x86 has its own name decoration that could change these results. I also couldn't test `raw-dylib` on Rust's `windows-gnu` target, because the `dlltool` from a minimal rustup install failed with a `CreateProcess` error.
+
+### [Ordinal measurements]($section.id('ordinal-measurements'))
+
+To time ordinals, I generated minimal x64 exes that only load and exit. Each one imports every named export of a DLL that isn't forwarded to another DLL, repeated 40 times to get above the noise. A name import also stores a hint, which is a guess at the name's position in the DLL's export table, so I timed names with a correct hint and with a hint of 0. These are medians over 200 runs of process start to exit, on one machine, where an exe with no imports took 2,766 µs:
+
+| DLL | Imports | Ordinal | Name, correct hint | Name, hint of 0 |
+|-----|---------|---------|--------------------|-----------------|
+| `ntdll.dll` | 100,880 | 4,220 µs | 5,056 µs | 9,705 µs |
+| `kernel32.dll` | 59,480 | 3,684 µs | 4,108 µs | 6,596 µs |
+
+Compared to the exe with no imports, that's about 15 ns per import by ordinal, 23 ns by name with a correct hint, and 64 to 69 ns by name with a bad one. Repeating the names may flatter the name columns a little.
+
+Ordinals also make the file smaller, since it doesn't have to store the names. With each export imported once, the exes come out at:
+
+| DLL | Imports | Ordinal | Name |
+|-----|---------|---------|------|
+| `ntdll.dll` | 2,522 | 41,472 bytes | 103,424 bytes |
+| `kernel32.dll` | 1,487 | 25,088 bytes | 58,880 bytes |
+
+That's about 23 to 25 bytes per import.
+
+For stability, I compared one build per Windows 10 and 11 release from the Microsoft symbol server. Usually well over half of the ordinals moved from one release to the next, and updates within a release can move them too. From 19041.928 to 19041.3031, 516 of the 1,633 named exports in `kernel32.dll` changed ordinal, and from 19041.928 to 19041.7802, 2,160 of the 2,429 in `ntdll.dll` did.
